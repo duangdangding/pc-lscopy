@@ -143,7 +143,10 @@ cargo clippy           # lint
     协议完全后向兼容。发送侧弹窗内 `#tf-send-list` 列出全部待传文件，按 `transfer-progress`
     事件实时推进每行状态。
   - 发送：在线设备直接选（`transfer_send`）或手动 IP（`transfer_send_ip`，探测配置端口 +
-    8765 的 `/info`）；已配对设备用对方配对码做 XOR 流加密（X-Enc-Nonce 头），未配对明文；
+    8765 的 `/info`）；**已配对且对端 `/info` 声明 `xenc=1`**（支持解密）才用对方配对码做
+    XOR 流加密（X-Enc-Nonce 头），否则明文——旧版安卓不支持解密，加密会让对方存下密文
+    （曾导致 PC→安卓发 APK 接收"成功"但无法安装）。本机 `/info` 响应带 `xenc: 1` 表明
+    支持解密；`resolve_by_id` 发送前会探测一次 `/info` 取该能力，探测失败按不支持处理。
     旧版应用/安卓端无 `/recv`，发送方按 404 提示「对方版本过旧」。
   - 传输记录只记**接收成功**的条目（SQLite `transfers` 表，保留最近 200 条；发送结果走
     弹窗/toast 不入库，查询按 `direction='recv' AND ok=1` 过滤）；前端靠 `transfer-progress` /

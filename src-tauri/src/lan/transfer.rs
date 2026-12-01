@@ -9,8 +9,9 @@
 //! - **接收确认**：默认每次收到文件都弹窗手动确认（60 秒无操作自动拒绝）；
 //!   开启「自动接收」（transfer_auto_accept）后直接收，不弹窗
 //! - 接收文件保存到局域网同步的「文件存储路径」（download_dir）；未设置时回落系统下载目录
-//! - 传输全程流式读写（64KB 块），不把文件载入内存；发送方持有对方配对码（已配对）时
-//!   用配对码做 XOR 流加密，未配对/手动 IP 时明文发送；接收方按 X-Enc-Nonce 头判断是否解密
+//! - 传输全程流式读写（64KB 块），不把文件载入内存；发送方持有对方配对码（已配对）
+//!   且对端 /info 声明 xenc=1（支持解密）时用配对码做 XOR 流加密，否则明文发送
+//!   （旧版安卓不支持解密，加密会让对方存下密文）；接收方按 X-Enc-Nonce 头判断是否解密
 //! - 收发双方都会把结果写入 SQLite transfers 表（保留最近 200 条），并向前端发
 //!   transfer-progress / transfer-changed / transfer-incoming 事件
 
@@ -645,12 +646,14 @@ fn recv_body(
 
 // ---------- 发送端 ----------
 
-/// 发送目标：主机 + 端口 + 显示名 + 可选配对码（有则加密传输）
+/// 发送目标：主机 + 端口 + 显示名 + 可选配对码 + 对端是否支持 X-Enc 解密
+/// （配对码与 xenc 同时满足才加密传输；旧版安卓不支持解密，必须回退明文）
 struct SendTarget {
     host: String,
     port: u16,
     name: String,
     token: Option<String>,
+    xenc: bool,
 }
 
 /// 按设备 id 解析目标：在线发现的最新地址优先，配对记录兜底地址与配对码
@@ -662,20 +665,30 @@ fn resolve_by_id(app: &AppHandle, device_id: &str) -> Result<SendTarget, String>
             return Err("该设备在黑名单中".to_string());
         }
     }
-    let discovered = state.lan.discovered.lock().unwrap();
-    let s = state.lan.settings.lock().unwrap();
-    let d = discovered
-        .get(device_id)
-        .map(|d| d.device.clone())
-        .or_else(|| s.paired.get(device_id).cloned())
-        .ok_or_else(|| "设备不在线".to_string())?;
-    let host = d.host.ok_or_else(|| "设备离线".to_string())?;
-    let token = s.paired.get(device_id).and_then(|p| p.token.clone());
+    let (host, port, name, token) = {
+        let discovered = state.lan.discovered.lock().unwrap();
+        let s = state.lan.settings.lock().unwrap();
+        let d = discovered
+            .get(device_id)
+            .map(|d| d.device.clone())
+            .or_else(|| s.paired.get(device_id).cloned())
+            .ok_or_else(|| "设备不在线".to_string())?;
+        let host = d.host.ok_or_else(|| "设备离线".to_string())?;
+        let token = s.paired.get(device_id).and_then(|p| p.token.clone());
+        (host, d.port, d.name, token)
+    };
+    // 探测对端是否支持 X-Enc 解密（/info 带 xenc=1）；探测失败按不支持处理：
+    // 回退明文保证可用——旧版安卓收到密文会原样落盘，文件直接报废
+    let xenc = fetch_info(&host, port, Duration::from_secs(2))
+        .ok()
+        .and_then(|info| info.get("xenc").and_then(|v| v.as_i64()))
+        == Some(1);
     Ok(SendTarget {
         host,
-        port: d.port,
-        name: d.name,
+        port,
+        name,
         token,
+        xenc,
     })
 }
 
@@ -705,8 +718,10 @@ fn resolve_by_ip(app: &AppHandle, ip: &str) -> Result<SendTarget, String> {
                         return Err("该设备在黑名单中".to_string());
                     }
                 }
-                // 对方恰好是已配对设备时带上配对码（加密传输）
+                // 对方恰好是已配对设备时带上配对码（对端支持解密时加密传输）
                 let token = s.paired.get(&device_id).and_then(|d| d.token.clone());
+                // 对端 /info 声明 xenc=1 才认为它支持 X-Enc 解密
+                let xenc = info.get("xenc").and_then(|v| v.as_i64()) == Some(1);
                 let name = info
                     .get("name")
                     .and_then(|v| v.as_str())
@@ -718,6 +733,7 @@ fn resolve_by_ip(app: &AppHandle, ip: &str) -> Result<SendTarget, String> {
                     port: p,
                     name,
                     token,
+                    xenc,
                 });
             }
             Err(LanErr::Blocked(_)) => return Err("你已被对方拉黑，无法发送".to_string()),
@@ -869,8 +885,13 @@ fn send_one(
         let s = state.lan.settings.lock().unwrap();
         (s.device_id.clone(), s.device_name.clone())
     };
-    // 已配对（持有对方配对码）时加密传输；未配对/手动 IP 明文
-    let nonce = target.token.as_deref().map(gen_nonce);
+    // 已配对（持有对方配对码）且对端声明支持 X-Enc 解密（xenc=1）时加密传输；
+    // 未配对/手动 IP/对端不支持解密（旧版安卓）时明文
+    let nonce = if target.xenc {
+        target.token.as_deref().map(gen_nonce)
+    } else {
+        None
+    };
     let mut req = format!(
         "POST /recv?name={}&size={total} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nX-Device-Id: {my_id}\r\nX-Device-Name: {}\r\nX-Device-Model: {}\r\n",
         url_encode(name),

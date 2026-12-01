@@ -809,6 +809,8 @@ fn handle_info(app: &AppHandle, stream: &mut TcpStream, headers: &HashMap<String
         "model": device_model(),
         "sharing": s.sharing,
         "autoAccept": s.auto_accept_pair,
+        // 支持互传文件的 X-Enc 流解密：发送方仅对声明该能力的对端加密（旧版安卓无此字段，回退明文）
+        "xenc": 1,
         "version": 1,
     });
     respond_json(stream, 200, &body.to_string());
