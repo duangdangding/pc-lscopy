@@ -727,8 +727,44 @@ fn resolve_by_ip(app: &AppHandle, ip: &str) -> Result<SendTarget, String> {
     Err("未找到设备：请确认 IP 正确且对方应用已启动".to_string())
 }
 
-/// 发送方读取响应（响应体很小，简化版读取）
-fn read_simple_response(stream: &mut TcpStream) -> Result<HttpResp, LanErr> {
+/// 读取响应的一小段；短读超时用于轮询取消标记，整体等待仍受原读写超时约束
+fn read_response_chunk(
+    stream: &mut TcpStream,
+    tmp: &mut [u8],
+    started: Instant,
+    timeout: Option<Duration>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<usize, LanErr> {
+    loop {
+        if is_cancelled() {
+            return Err(LanErr::Net("已取消发送".into()));
+        }
+        match stream.read(tmp) {
+            Ok(n) => return Ok(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if timeout.is_some_and(|t| started.elapsed() >= t) {
+                    return Err(LanErr::Net("等待对方响应超时".into()));
+                }
+            }
+            Err(e) => return Err(LanErr::Net(e.to_string())),
+        }
+    }
+}
+
+/// 发送方读取响应（响应体很小）；有 Content-Length 时收满即返回，不再空等对方关闭连接
+fn read_simple_response(
+    stream: &mut TcpStream,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<HttpResp, LanErr> {
+    let timeout = stream.read_timeout().ok().flatten();
+    let started = Instant::now();
+    // shutdown 通常能立即打断阻塞读；短超时轮询再兜底，避免个别平台上取消迟迟不生效
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let head_end = loop {
@@ -738,7 +774,7 @@ fn read_simple_response(stream: &mut TcpStream) -> Result<HttpResp, LanErr> {
         if buf.len() > 64 * 1024 {
             return Err(LanErr::Net("响应头过大".into()));
         }
-        let n = stream.read(&mut tmp).map_err(|e| LanErr::Net(e.to_string()))?;
+        let n = read_response_chunk(stream, &mut tmp, started, timeout, is_cancelled)?;
         if n == 0 {
             return Err(LanErr::Net("连接被关闭".into()));
         }
@@ -753,12 +789,28 @@ fn read_simple_response(stream: &mut TcpStream) -> Result<HttpResp, LanErr> {
         .nth(1)
         .and_then(|c| c.parse().ok())
         .unwrap_or(0);
-    // 读完剩余响应体（直到连接关闭；响应体都很小）
+    let content_length = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    // 没有 Content-Length 时保持旧协议兼容，读到连接关闭为止
     loop {
-        match stream.read(&mut tmp) {
+        if let Some(len) = content_length {
+            if body.len() >= len {
+                body.truncate(len);
+                break;
+            }
+        }
+        match read_response_chunk(stream, &mut tmp, started, timeout, is_cancelled) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&tmp[..n]),
-            Err(_) => break,
+            Err(e) if content_length.is_none() && e.to_string().contains("已取消") => return Err(e),
+            Err(_) if content_length.is_none() => break,
+            Err(e) => return Err(e),
         }
         if body.len() > 1024 * 1024 {
             break;
@@ -880,8 +932,8 @@ fn send_one(
     }
     let _ = stream.flush();
 
-    // 等待对方响应（含手动确认窗口期）：取消命令 shutdown 连接后这里会立即报错
-    let resp = match read_simple_response(&mut stream) {
+    // 等待对方响应（含手动确认窗口期）：shutdown + 短超时轮询保证取消及时生效
+    let resp = match read_simple_response(&mut stream, &|| is_cancelled(app)) {
         Ok(r) => r,
         Err(e) => {
             if is_cancelled(app) {
@@ -890,6 +942,10 @@ fn send_one(
             return Err(e);
         }
     };
+    // 取消可能与对方的 409 超时响应同时到达；用户主动取消优先，不能误报确认超时
+    if is_cancelled(app) {
+        return Err(LanErr::Net("已取消发送".into()));
+    }
     match resp.code {
         200 => Ok(sent),
         // 对方是旧版 lscopy 或安卓端（没有 /recv 端点）
@@ -974,36 +1030,36 @@ fn propose_batch(
         url_encode(&my_name),
         url_encode(&device_model()),
     );
+    let is_cancelled =
+        || app.state::<AppState>().lan.transfer_cancel.load(Ordering::SeqCst);
     let result = (|| {
         if stream
             .write_all(req.as_bytes())
             .and_then(|_| stream.write_all(manifest.as_bytes()))
             .is_err()
         {
-            return BatchProposal::Failed("发送清单失败".into());
+            return BatchProposal::Failed(if is_cancelled() {
+                "已取消发送".into()
+            } else {
+                "发送清单失败".into()
+            });
         }
-        if app
-            .state::<AppState>()
-            .lan
-            .transfer_cancel
-            .load(Ordering::SeqCst)
-        {
+        if is_cancelled() {
             return BatchProposal::Failed("已取消发送".into());
         }
-        let resp = match read_simple_response(&mut stream) {
+        let resp = match read_simple_response(&mut stream, &is_cancelled) {
             Ok(r) => r,
             Err(e) => {
-                if app
-                    .state::<AppState>()
-                    .lan
-                    .transfer_cancel
-                    .load(Ordering::SeqCst)
-                {
+                if is_cancelled() {
                     return BatchProposal::Failed("已取消发送".into());
                 }
                 return BatchProposal::Failed(e.to_string());
             }
         };
+        // 对方超时响应与用户取消可能同时发生，取消优先
+        if is_cancelled() {
+            return BatchProposal::Failed("已取消发送".into());
+        }
         match resp.code {
             200 => {
                 let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);

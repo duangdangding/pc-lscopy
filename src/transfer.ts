@@ -71,6 +71,7 @@ interface TransferBatchIncoming {
 
 let selectedDeviceId: string | null = null;
 let sending = false;
+let cancelRequested = false;
 let sweeping = false;
 let devices: LanDeviceDto[] = [];
 
@@ -204,6 +205,7 @@ async function sendPaths(paths: string[], target: { deviceId?: string; ip?: stri
   if (sending) return;
   if (!paths.length) return;
   sending = true;
+  cancelRequested = false;
   const pickBtn = $<HTMLButtonElement>("#tf-pick");
   const cancelBtn = $<HTMLButtonElement>("#tf-cancel");
   pickBtn.disabled = true;
@@ -216,15 +218,20 @@ async function sendPaths(paths: string[], target: { deviceId?: string; ip?: stri
     const msg = target.ip
       ? await invoke<string>("transfer_send_ip", { ip: target.ip, paths })
       : await invoke<string>("transfer_send", { deviceId: target.deviceId, paths });
-    if (msg.startsWith("已发送") || msg.startsWith("已取消")) {
+    if (cancelRequested && !msg.startsWith("已取消")) {
+      // 后端错误与取消同时返回时，以用户取消为准，不弹迟到的超时/连接错误
+      showResultToast("已取消发送");
+    } else if (msg.startsWith("已发送") || msg.startsWith("已取消")) {
       showResultToast(msg); // 全部成功/用户取消：30s 后自动关闭
     } else {
       alertDialog(msg); // 有失败：保留手动关闭，避免错过错误信息
     }
   } catch (e) {
-    alertDialog(`发送失败: ${e}`);
+    if (cancelRequested) showResultToast("已取消发送");
+    else alertDialog(`发送失败: ${e}`);
   } finally {
     sending = false;
+    cancelRequested = false;
     pickBtn.disabled = false;
     showProgress(false);
     refreshHistory();
@@ -233,6 +240,8 @@ async function sendPaths(paths: string[], target: { deviceId?: string; ip?: stri
 
 // 取消发送：中断当前连接，剩余文件跳过（已传完的文件不受影响）
 $<HTMLButtonElement>("#tf-cancel").onclick = () => {
+  if (!sending) return;
+  cancelRequested = true;
   const cancelBtn = $<HTMLButtonElement>("#tf-cancel");
   cancelBtn.disabled = true;
   cancelBtn.textContent = "正在取消…";
