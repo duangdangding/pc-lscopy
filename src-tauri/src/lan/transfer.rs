@@ -166,15 +166,51 @@ fn recv_dir(app: &AppHandle) -> Option<PathBuf> {
 
 // ---------- 接收端：POST /recv ----------
 
-/// 接收确认：互传窗口「待接收」列表等待用户答复（最多 CONFIRM_TIMEOUT_SECS 秒），无人应答返回 None
+/// 等待用户确认期间监视对端连接：确认等待放到线程里，HTTP 线程用 peek 轮询
+/// （peek 不消费数据——/recv 确认时 body 可能已在 socket 里等待，不能 read）。
+/// 返回 None = 对端在等待期间断开（取消发送/断网）；Some(r) = 确认结果（r 为 None 表示超时）
+fn await_with_peer_watch<T: Send + 'static>(
+    stream: &TcpStream,
+    wait: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<Option<T>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(wait());
+    });
+    // 短读超时兼作轮询间隔：peek 每次最多阻塞这么久
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let mut buf = [0u8; 1];
+    loop {
+        match rx.try_recv() {
+            Ok(r) => return Some(r),
+            Err(mpsc::TryRecvError::Empty) => {}
+            // 等待线程异常退出（不应发生），按无答复处理
+            Err(mpsc::TryRecvError::Disconnected) => return Some(None),
+        }
+        match stream.peek(&mut buf) {
+            Ok(0) => return None, // 对端关闭了连接
+            Ok(_) => {}           // 有数据在途（body 正在发来），对端存活
+            Err(e) => match e.kind() {
+                // 无数据且未断开：对端还在等我们答复
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {}
+                // 连接被重置等异常：对端已走
+                _ => return None,
+            },
+        }
+    }
+}
+
+/// 接收确认：互传窗口「待接收」列表等待用户答复（最多 CONFIRM_TIMEOUT_SECS 秒），无人应答返回 None。
+/// 外层 None 表示等待期间对端取消了发送（连接已断开，无需回复/排空）
 fn ask_recv_approval(
     app: &AppHandle,
+    stream: &TcpStream,
     peer: &str,
     name: &str,
     size: u64,
     host: &str,
     dev_key: &str,
-) -> Option<bool> {
+) -> Option<Option<bool>> {
     // 收到文件请求时自动弹出互传窗口，否则窗口关着时请求只会等到超时
     crate::present_window(app, "transfer");
     // macOS 整个 App 可能被隐藏（NSApplication.hide），需要先唤回
@@ -199,15 +235,23 @@ fn ask_recv_approval(
             "device_key": dev_key,
         }),
     );
-    let r = rx
-        .recv_timeout(Duration::from_secs(CONFIRM_TIMEOUT_SECS))
-        .ok();
+    // 等待答复的同时监视对端连接：对方取消发送时立即收兵，不再干等倒计时
+    let r = await_with_peer_watch(stream, move || {
+        rx.recv_timeout(Duration::from_secs(CONFIRM_TIMEOUT_SECS)).ok()
+    });
     app.state::<AppState>()
         .lan
         .pending_recvs
         .lock()
         .unwrap()
         .remove(&req_id);
+    if r.is_none() {
+        // 对端在等待确认期间取消发送：通知前端移除待接收行并提示
+        let _ = app.emit(
+            "transfer-recv-cancel",
+            json!({ "request_id": req_id, "peer": peer, "name": name }),
+        );
+    }
     r
 }
 
@@ -307,10 +351,12 @@ pub fn handle_recv(
     // 默认手动确认：待接收列表等待用户答复（开启「自动接收」/「本批都接收」临时免确认/批量清单已勾选则跳过）
     if !auto_accept && !batch_trusted && !batch_hit {
         let (accepted, err_code) =
-            match ask_recv_approval(app, &peer, &name, total, client_ip, &dev_key) {
-            Some(true) => (true, 0),
-            Some(false) => (false, 403),
-            None => (false, 409),
+            match ask_recv_approval(app, stream, &peer, &name, total, client_ip, &dev_key) {
+            Some(Some(true)) => (true, 0),
+            Some(Some(false)) => (false, 403),
+            Some(None) => (false, 409),
+            // 等待确认期间对端已取消发送：连接断开，直接收兵（不回复、不排空）
+            None => return,
         };
         if !accepted {
             let body = match err_code {
@@ -560,17 +606,28 @@ pub fn handle_batch(
                 "files": files.iter().map(|(n, s)| json!({"name": n, "size": s})).collect::<Vec<_>>(),
             }),
         );
-        let r = rx.recv_timeout(Duration::from_secs(BATCH_CONFIRM_TIMEOUT_SECS));
+        // 等待勾选答复的同时监视对端连接：对方取消发送时立即收兵，不再干等倒计时
+        let r = await_with_peer_watch(stream, move || {
+            rx.recv_timeout(Duration::from_secs(BATCH_CONFIRM_TIMEOUT_SECS)).ok()
+        });
         state.lan.pending_batches.lock().unwrap().remove(&req_id);
         match r {
-            Ok(mut idx) => {
+            Some(Some(mut idx)) => {
                 idx.retain(|i| *i < files.len());
                 idx.sort_unstable();
                 idx.dedup();
                 idx
             }
-            Err(_) => {
+            Some(None) => {
                 respond_json(stream, 409, r#"{"error":"confirm_timeout"}"#);
+                return;
+            }
+            // 等待确认期间对端已取消发送：通知前端移除待接收行并提示（连接已断开，不回复）
+            None => {
+                let _ = app.emit(
+                    "transfer-recv-cancel",
+                    json!({ "request_id": req_id, "peer": peer }),
+                );
                 return;
             }
         }

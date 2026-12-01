@@ -134,6 +134,11 @@ cargo clippy           # lint
     `transfer_trusted`，10 分钟滑动期内后续文件免确认直收，每收一个重新计时）；
     收到请求时自动弹出 transfer 窗口（mac 还要 `app.show()`）。
     拒绝/超时后排空请求体（上限 64MB）再断连，让发送方读到明确错误而非写失败。
+    等待确认期间用 `await_with_peer_watch` 监视对端连接：确认等待放线程里，HTTP 线程
+    以 300ms 读超时循环 **peek**（不能 read——/recv 确认时 body 可能已在 socket 里，
+    peek 不消费数据），对端断开（取消发送/断网）立即收兵、发 `transfer-recv-cancel`
+    事件让前端移除待接收行并提示「已取消发送」，不回响应也不排空（连接已死）；
+    单文件与批量（/batch）两条等待路径都走它。
   - **批量清单**：发送方一次选多个文件时先 `POST /batch`（JSON：`batchId` + `files` 名称/大小
     列表，上限 1MB / 500 个文件）：自动接收或命中 `transfer_trusted` 时整批直收；否则
     `transfer-batch-incoming` 事件弹到「待接收」列表，用户逐个勾选后 `transfer_respond_batch`

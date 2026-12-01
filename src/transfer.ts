@@ -742,6 +742,17 @@ listen<{ peer: string; name: string; msg: string }>("transfer-recv-abort", (e) =
   showResultToast(`接收中断：${e.payload.name}（对方取消发送或网络断开）`, 10);
 });
 
+// 等待确认期间对方取消发送 → 移除对应待接收行并提示（后端已不再等答复）
+listen<{ request_id: string; peer: string; name?: string }>("transfer-recv-cancel", (e) => {
+  const removed =
+    pendingRecvs.delete(e.payload.request_id) ||
+    pendingBatches.delete(e.payload.request_id);
+  if (!removed) return;
+  renderPendingRecvs();
+  const what = e.payload.name ? `「${e.payload.name}」` : "的文件";
+  showResultToast(`${e.payload.peer} 已取消发送${what}`, 10);
+});
+
 // 设备上下线 → 刷新设备列表
 listen("lan-state-changed", refreshDevices);
 
