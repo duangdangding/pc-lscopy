@@ -386,6 +386,11 @@ pub fn handle_recv(
         }
         Err(e) => {
             let _ = std::fs::remove_file(&dest);
+            // 通知前端清除接收进度条并提示中断（对方取消发送/网络断开），否则会一直停在接收状态
+            let _ = app.emit(
+                "transfer-recv-abort",
+                json!({ "peer": peer, "name": saved_name, "msg": e }),
+            );
             // 接收失败不入传输记录（记录只保留接收成功的条目）
             let body = format!(r#"{{"error":"{e}"}}"#);
             respond_json(stream, 500, &body);

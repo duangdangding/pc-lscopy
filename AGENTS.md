@@ -150,7 +150,9 @@ cargo clippy           # lint
     旧版应用/安卓端无 `/recv`，发送方按 404 提示「对方版本过旧」。
   - 传输记录只记**接收成功**的条目（SQLite `transfers` 表，保留最近 200 条；发送结果走
     弹窗/toast 不入库，查询按 `direction='recv' AND ok=1` 过滤）；前端靠 `transfer-progress` /
-    `transfer-changed` 事件刷新；设备列表只显示在线设备，窗口内每 3s 轮询 + 每 10s 深度扫描。
+    `transfer-changed` 事件刷新；接收中断（`recv_body` 失败，如对方取消/断网）时额外发
+    `transfer-recv-abort`，前端收起接收进度条并 toast 提示，否则会一直停在接收状态；
+    设备列表只显示在线设备，窗口内每 3s 轮询 + 每 10s 深度扫描。
     单条删除（`transfer_delete`）与清空（`transfer_clear_history`）都会三选一询问是否连同
     文件删除——只删接收保存的文件，**绝不碰发送源文件**（`remove_recv_file` 按 direction 拦截）。
   - 发送成功的结果提示是底部 toast（默认 30s 倒计时自动关闭），有失败时仍用 alert 手动关闭。

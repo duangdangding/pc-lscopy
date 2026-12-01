@@ -736,6 +736,12 @@ listen<TransferProgress>("transfer-progress", (e) => {
 // 传输完成/失败 → 刷新记录
 listen("transfer-changed", refreshHistory);
 
+// 接收中断（对方取消发送/网络断开）→ 收起进度条并提示，否则会一直停在接收状态
+listen<{ peer: string; name: string; msg: string }>("transfer-recv-abort", (e) => {
+  showProgress(false);
+  showResultToast(`接收中断：${e.payload.name}（对方取消发送或网络断开）`, 10);
+});
+
 // 设备上下线 → 刷新设备列表
 listen("lan-state-changed", refreshDevices);
 
