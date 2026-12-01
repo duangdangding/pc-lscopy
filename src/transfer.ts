@@ -222,7 +222,7 @@ async function sendPaths(paths: string[], target: { deviceId?: string; ip?: stri
       // 后端错误与取消同时返回时，以用户取消为准，不弹迟到的超时/连接错误
       showResultToast("已取消发送");
     } else if (msg.startsWith("已发送") || msg.startsWith("已取消")) {
-      showResultToast(msg); // 全部成功/用户取消：30s 后自动关闭
+      showResultToast(msg); // 全部成功/用户取消：10s 后自动关闭
     } else {
       alertDialog(msg); // 有失败：保留手动关闭，避免错过错误信息
     }
@@ -248,9 +248,9 @@ $<HTMLButtonElement>("#tf-cancel").onclick = () => {
   invoke("transfer_cancel").catch(() => {});
 };
 
-// 发送成功提示：底部 toast，倒计时 30s 自动关闭（可点 × 立即关闭）
+// 发送成功提示：底部 toast，倒计时 10s 自动关闭（可点 × 立即关闭）
 let toastTimer: number | undefined;
-function showResultToast(message: string, seconds = 30) {
+function showResultToast(message: string, seconds = 10) {
   document.querySelector(".tf-toast")?.remove();
   if (toastTimer !== undefined) window.clearInterval(toastTimer);
   const toast = document.createElement("div");

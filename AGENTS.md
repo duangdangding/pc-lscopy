@@ -160,7 +160,7 @@ cargo clippy           # lint
     设备列表只显示在线设备，窗口内每 3s 轮询 + 每 10s 深度扫描。
     单条删除（`transfer_delete`）与清空（`transfer_clear_history`）都会三选一询问是否连同
     文件删除——只删接收保存的文件，**绝不碰发送源文件**（`remove_recv_file` 按 direction 拦截）。
-  - 发送成功的结果提示是底部 toast（默认 30s 倒计时自动关闭），有失败时仍用 alert 手动关闭。
+  - 发送成功的结果提示是底部 toast（默认 10s 倒计时自动关闭），有失败时仍用 alert 手动关闭。
   - 密钥流 8 字节块全局对齐（`xor_crypt_at` 带 chunk_base），收发两端块大小都必须是 8 的倍数。
 - **批量删除三选一**：范围内有置顶记录时用 `choiceDialog` 提供「取消 / 只删非置顶 / 连同置顶删除」，
   不要退回二选一弹窗（取消语义会被占用）。
