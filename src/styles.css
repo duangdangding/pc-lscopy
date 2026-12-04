@@ -297,6 +297,7 @@ body {
 .clip-del,
 .clip-pin,
 .clip-view,
+.clip-save,
 .clip-web,
 .clip-filepaste {
   background: none;
@@ -309,6 +310,7 @@ body {
 }
 
 .clip-view:hover,
+.clip-save:hover,
 .clip-web:hover,
 .clip-filepaste:hover {
   color: var(--accent);
@@ -460,6 +462,135 @@ body {
 .confirm-btns.stacked .btn {
   width: 100%;
   white-space: normal;
+}
+
+/* ---------- 文字 / 图片详情 ---------- */
+
+.clip-detail-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  background: rgba(0, 0, 0, 0.62);
+  animation: fade-in 0.15s ease;
+}
+
+.clip-detail-box {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-item);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  animation: pop-in 0.18s ease;
+}
+
+.clip-detail-box.text {
+  width: fit-content;
+  max-width: calc(100vw - 20px);
+}
+
+.clip-detail-box.image {
+  width: 400px;
+  height: min(540px, calc(100vh - 20px));
+  min-width: 280px;
+  min-height: 220px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100vh - 20px);
+  resize: both;
+}
+
+.clip-detail-header {
+  flex: 0 0 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.clip-detail-box .clip-detail-header {
+  cursor: move;
+  touch-action: none;
+}
+
+.clip-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-detail-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.clip-detail-save svg,
+.clip-detail-close svg {
+  width: 15px;
+  height: 15px;
+}
+
+.clip-detail-close {
+  width: 28px;
+  height: 28px;
+  padding: 5px;
+  align-self: center;
+}
+
+/* 默认 400×500；可拖动右下角调整详情窗口大小，小窗口按可用空间限制 */
+.clip-detail-text {
+  display: block;
+  width: 400px;
+  height: 500px;
+  min-width: 260px;
+  min-height: 160px;
+  max-width: calc(100vw - 22px);
+  max-height: calc(100vh - 64px);
+  padding: 12px;
+  resize: both;
+  overflow: auto;
+  border: 0;
+  outline: none;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.65 var(--app-font);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.clip-detail-text::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.clip-detail-text::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+.clip-image-stage {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  background: #111118;
+}
+
+.clip-image-stage .viewer-container {
+  width: 100%;
+  height: 100%;
+}
+
+html.mac .clip-detail-overlay {
+  border-radius: 10px;
 }
 
 /* ---------- 设置页 ---------- */

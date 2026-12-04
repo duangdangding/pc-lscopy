@@ -7,6 +7,8 @@ import { alertDialog, confirmDialog } from "./confirm";
 import { initLockGuard } from "./lock";
 import { icons } from "./icons";
 import { autoCheckEnabled, checkUpdate } from "./updater";
+import { closeClipDetail, isClipDetailOpen, openClipDetail } from "./clip-detail";
+import { saveClipAs } from "./save-as";
 
 // macOS 无边框窗口没有系统圆角（Windows 由 DWM 自动圆角）：给 <html> 加 .mac，
 // styles.css 据此把面板裁成圆角（与后端 Vibrancy 的 10px 一致）
@@ -340,17 +342,30 @@ async function refresh(keepSelection = false) {
     view.innerHTML = icons.eye;
     view.title =
       c.kind === "image"
-        ? "用看图软件打开"
+        ? "查看图片（缩放 / 旋转 / 全屏）"
         : c.kind === "file"
           ? "用系统默认应用打开"
-          : "用记事本打开全文";
+          : "查看全文";
     view.onclick = async (e) => {
       e.stopPropagation();
       try {
-        await invoke("open_clip_with_system", { id: c.id });
+        if (c.kind === "file") {
+          await invoke("open_clip_with_system", { id: c.id });
+        } else {
+          await openClipDetail(c, () => saveClipAs(c));
+        }
       } catch (err) {
         alertDialog(`打开失败: ${err}`);
       }
+    };
+
+    const saveAs = document.createElement("button");
+    saveAs.className = "clip-save";
+    saveAs.innerHTML = icons.download;
+    saveAs.title = c.kind === "file" ? "文件另存为" : c.kind === "image" ? "图片另存为 PNG" : "文字另存为 TXT";
+    saveAs.onclick = async (e) => {
+      e.stopPropagation();
+      await saveClipAs(c);
     };
 
     const pin = document.createElement("button");
@@ -376,6 +391,7 @@ async function refresh(keepSelection = false) {
     };
 
     actions.appendChild(view);
+    actions.appendChild(saveAs);
     actions.appendChild(pin);
     actions.appendChild(del);
     meta.appendChild(left);
@@ -419,6 +435,25 @@ async function refresh(keepSelection = false) {
 
 // ---------- 键盘导航：↑↓ 选择，Enter 粘贴，Esc 关闭 ----------
 document.addEventListener("keydown", async (e) => {
+  // 详情打开时，ESC 只关闭详情（图片全屏时先退出全屏），方向键和回车不操作底层列表
+  if (isClipDetailOpen()) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => undefined);
+      } else {
+        closeClipDetail();
+      }
+    } else if (
+      ["ArrowDown", "ArrowUp", "Enter"].includes(e.key) &&
+      !(e.target as HTMLElement).closest("textarea, button, input")
+    ) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    return;
+  }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     if (!clips.length) return;
@@ -473,6 +508,7 @@ toggleEnabledEl.addEventListener("change", () => {
 // 后端新增记录 / 面板显示时自动刷新
 listen("clip-added", () => refresh(true));
 listen("panel-shown", () => {
+  closeClipDetail();
   searchEl.value = "";
   keyword = "";
   // 标记下一次刷新可播入场动画；refresh 里会比对内容签名，没变则不播

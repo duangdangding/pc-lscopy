@@ -1597,6 +1597,156 @@ fn get_clip_image(state: State<AppState>, id: i64) -> Option<String> {
     img.map(|b| B64.encode(b))
 }
 
+// 文字详情读取完整内容；列表里的 preview 只有前 300 个字符
+#[tauri::command]
+fn get_clip_text(state: State<AppState>, id: i64) -> Result<String, String> {
+    let db = state.db.lock().unwrap();
+    let (kind, content): (String, Option<String>) = db
+        .query_row(
+            "SELECT kind, content FROM clips WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    if kind != "text" {
+        return Err("该记录不是文字".into());
+    }
+    Ok(content.unwrap_or_default())
+}
+
+// 另存为前读取原始文件路径，用于确定默认文件名及单文件 / 多文件保存方式
+#[tauri::command]
+fn get_clip_file_paths(state: State<AppState>, id: i64) -> Result<Vec<String>, String> {
+    let db = state.db.lock().unwrap();
+    let (kind, content): (String, Option<String>) = db
+        .query_row(
+            "SELECT kind, content FROM clips WHERE id=?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    if kind != "file" {
+        return Err("该记录不是文件".into());
+    }
+    let paths: Vec<String> = content
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    if paths.is_empty() {
+        return Err("文件路径为空".into());
+    }
+    Ok(paths)
+}
+
+// 多文件保存到同一目录时，重名自动追加“ (n)”，不覆盖目录里已有文件
+fn available_save_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let original = std::path::Path::new(name);
+    let stem = original
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let ext = original.extension().map(|s| s.to_string_lossy());
+    for index in 0.. {
+        let candidate_name = if index == 0 {
+            name.to_string()
+        } else {
+            match &ext {
+                Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
+                _ => format!("{stem} ({index})"),
+            }
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+// 单条记录另存为：文字写 UTF-8 文本，截图 / 图片写原始 PNG；
+// 单文件复制到所选文件路径，多文件复制到所选目录并保留文件名（重名自动改名）。
+#[tauri::command]
+fn save_clip_as(state: State<AppState>, id: i64, target: String) -> Result<usize, String> {
+    let (kind, content, image) = {
+        let db = state.db.lock().unwrap();
+        db.query_row(
+            "SELECT kind, content, image FROM clips WHERE id=?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+    let target = PathBuf::from(target);
+    match kind.as_str() {
+        "text" => {
+            std::fs::write(&target, content.unwrap_or_default()).map_err(|e| e.to_string())?;
+            Ok(1)
+        }
+        "image" => {
+            let png = image.ok_or("图片数据为空")?;
+            std::fs::write(&target, png).map_err(|e| e.to_string())?;
+            Ok(1)
+        }
+        "file" => {
+            let paths: Vec<String> = content
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            if paths.is_empty() {
+                return Err("文件路径为空".into());
+            }
+            if paths.len() == 1 {
+                let source = PathBuf::from(&paths[0]);
+                if !source.is_file() {
+                    return Err(format!("源文件不存在或不是文件: {}", source.display()));
+                }
+                if source == target {
+                    return Err("源文件与目标位置相同，请选择其他位置".into());
+                }
+                std::fs::copy(&source, &target).map_err(|e| e.to_string())?;
+                return Ok(1);
+            }
+            if !target.is_dir() {
+                return Err("多文件另存为需要选择目标目录".into());
+            }
+            // 先完整校验，避免源文件缺失时直到复制到一半才报错
+            let mut sources = Vec::with_capacity(paths.len());
+            for path in paths {
+                let source = PathBuf::from(path);
+                if !source.is_file() {
+                    return Err(format!("源文件不存在或不是文件: {}", source.display()));
+                }
+                let name = source
+                    .file_name()
+                    .ok_or_else(|| format!("无法取得文件名: {}", source.display()))?
+                    .to_string_lossy()
+                    .to_string();
+                sources.push((source, name));
+            }
+            let mut saved = 0;
+            for (source, name) in sources {
+                let destination = available_save_path(&target, &name);
+                std::fs::copy(&source, &destination).map_err(|e| {
+                    format!("保存 {} 失败: {e}", destination.display())
+                })?;
+                saved += 1;
+            }
+            Ok(saved)
+        }
+        _ => Err("不支持的记录类型".into()),
+    }
+}
+
 #[tauri::command]
 fn toggle_pin(state: State<AppState>, id: i64) -> Result<bool, String> {
     let db = state.db.lock().unwrap();
@@ -3917,6 +4067,9 @@ pub fn run() {
             delete_between,
             set_enabled,
             get_clip_image,
+            get_clip_text,
+            get_clip_file_paths,
+            save_clip_as,
             set_panel_pinned,
             get_panel_pinned,
             start_drag,
