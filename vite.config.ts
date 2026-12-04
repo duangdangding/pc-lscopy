@@ -34,6 +34,7 @@ export default defineConfig(async () => ({
     rollupOptions: {
       input: {
         main: r("./index.html"),
+        detail: r("./detail.html"),
         settings: r("./settings.html"),
         blocked: r("./blocked.html"),
         transfer: r("./transfer.html"),

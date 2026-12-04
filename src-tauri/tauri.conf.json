@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "lscopy",
-  "version": "1.11.0",
+  "version": "1.11.1",
   "identifier": "com.lsh.lscopy",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -26,6 +26,17 @@
         "visible": false,
         "minWidth": 320,
         "minHeight": 400
+      },
+      {
+        "label": "detail",
+        "title": "详情 - 共享剪贴板-卢",
+        "width": 520,
+        "height": 640,
+        "minWidth": 360,
+        "minHeight": 300,
+        "url": "detail.html",
+        "center": true,
+        "visible": false
       },
       {
         "label": "settings",

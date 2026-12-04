@@ -464,44 +464,31 @@ body {
   white-space: normal;
 }
 
-/* ---------- 文字 / 图片详情 ---------- */
+/* ---------- 独立文字 / 图片详情窗口（系统边框，可超出主面板并跨屏移动） ---------- */
 
-.clip-detail-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 80;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 10px;
-  background: rgba(0, 0, 0, 0.62);
-  animation: fade-in 0.15s ease;
-}
-
-.clip-detail-box {
+.detail-app {
   display: flex;
   flex-direction: column;
+  height: 100vh;
+  background: var(--bg);
+}
+
+.detail-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
   overflow: hidden;
-  background: var(--bg-item);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
-  animation: pop-in 0.18s ease;
 }
 
-.clip-detail-box.text {
-  width: fit-content;
-  max-width: calc(100vw - 20px);
-}
-
-.clip-detail-box.image {
-  width: 400px;
-  height: min(540px, calc(100vh - 20px));
-  min-width: 280px;
-  min-height: 220px;
-  max-width: calc(100vw - 20px);
-  max-height: calc(100vh - 20px);
-  resize: both;
+.detail-content.empty {
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  color: var(--text-dim);
+  text-align: center;
+  line-height: 1.7;
+  user-select: text;
 }
 
 .clip-detail-header {
@@ -512,11 +499,7 @@ body {
   gap: 8px;
   padding: 6px 8px 6px 12px;
   border-bottom: 1px solid var(--border);
-}
-
-.clip-detail-box .clip-detail-header {
-  cursor: move;
-  touch-action: none;
+  background: var(--bg-item);
 }
 
 .clip-detail-actions {
@@ -544,17 +527,16 @@ body {
   align-self: center;
 }
 
-/* 默认 400×500；可拖动右下角调整详情窗口大小，小窗口按可用空间限制 */
+/* 文本域填满独立窗口，内容超出时滚动；窗口本身用系统边框自由调整大小 */
 .clip-detail-text {
+  flex: 1;
   display: block;
-  width: 400px;
-  height: 500px;
-  min-width: 260px;
-  min-height: 160px;
-  max-width: calc(100vw - 22px);
-  max-height: calc(100vh - 64px);
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   padding: 12px;
-  resize: both;
+  resize: none;
   overflow: auto;
   border: 0;
   outline: none;
@@ -578,8 +560,10 @@ body {
 
 .clip-image-stage {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   width: 100%;
+  height: 100%;
   overflow: hidden;
   background: #111118;
 }
@@ -587,10 +571,6 @@ body {
 .clip-image-stage .viewer-container {
   width: 100%;
   height: 100%;
-}
-
-html.mac .clip-detail-overlay {
-  border-radius: 10px;
 }
 
 /* ---------- 设置页 ---------- */

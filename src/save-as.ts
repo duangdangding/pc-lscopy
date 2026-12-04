@@ -12,10 +12,12 @@ function fileName(path: string): string {
 }
 
 /** 文字 / 图片 / 文件统一另存为；多文件记录选择目录批量保存。 */
-export async function saveClipAs(clip: SaveClip) {
-  // 系统文件对话框会让主面板失焦，临时复用钉住状态阻止自动隐藏；不改变前端钉住按钮状态。
-  const wasPinned = await invoke<boolean>("get_panel_pinned");
-  await invoke("set_panel_pinned", { pinned: true });
+export async function saveClipAs(clip: SaveClip, protectMainPanel = true) {
+  // 主面板内打开系统文件对话框时，临时钉住防止失焦隐藏；独立详情窗口无需此保护。
+  const wasPinned = protectMainPanel
+    ? await invoke<boolean>("get_panel_pinned")
+    : null;
+  if (protectMainPanel) await invoke("set_panel_pinned", { pinned: true });
   let successMessage = "";
   try {
     let target: string | null;
@@ -51,7 +53,9 @@ export async function saveClipAs(clip: SaveClip) {
     await alertDialog(`另存为失败：${error}`);
     return;
   } finally {
-    await invoke("set_panel_pinned", { pinned: wasPinned });
+    if (wasPinned !== null) {
+      await invoke("set_panel_pinned", { pinned: wasPinned });
+    }
   }
   await alertDialog(successMessage);
 }

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>详情 - 共享剪贴板-卢</title>
+    <script type="module" src="/src/clip-detail.ts" defer></script>
+  </head>
+  <body>
+    <div class="detail-app">
+      <header class="clip-detail-header">
+        <strong id="detail-title">详情</strong>
+        <div class="clip-detail-actions">
+          <button id="detail-save" class="btn small clip-detail-save" title="另存为"></button>
+          <button id="detail-close" class="icon-btn clip-detail-close" title="关闭详情" aria-label="关闭详情"></button>
+        </div>
+      </header>
+      <main id="detail-content" class="detail-content empty">暂无详情</main>
+    </div>
+  </body>
+</html>

@@ -371,7 +371,15 @@ struct FrontApp {
     bundle: Option<String>,
 }
 
+// 独立详情窗口当前展示的记录；页面首次加载时主动读取，后续通过 open-detail 事件更新
+#[derive(Serialize, Clone)]
+struct ClipDetailRequest {
+    id: i64,
+    kind: String,
+}
+
 struct AppState {
+    detail_request: Mutex<Option<ClipDetailRequest>>,
     pub(crate) db: Mutex<Connection>,
     pub(crate) config: Mutex<AppConfig>,
     config_file: Mutex<PathBuf>,
@@ -1612,6 +1620,42 @@ fn get_clip_text(state: State<AppState>, id: i64) -> Result<String, String> {
         return Err("该记录不是文字".into());
     }
     Ok(content.unwrap_or_default())
+}
+
+// 打开独立的系统详情窗口，不再受 420px 主面板尺寸限制
+#[tauri::command]
+fn open_clip_detail(app: AppHandle, state: State<AppState>, id: i64) -> Result<(), String> {
+    let kind = {
+        let db = state.db.lock().unwrap();
+        db.query_row("SELECT kind FROM clips WHERE id=?1", params![id], |r| {
+            r.get::<_, String>(0)
+        })
+        .map_err(|e| e.to_string())?
+    };
+    if !matches!(kind.as_str(), "text" | "image") {
+        return Err("仅文字和图片支持详情查看".into());
+    }
+    let request = ClipDetailRequest {
+        id,
+        kind: kind.clone(),
+    };
+    *state.detail_request.lock().unwrap() = Some(request.clone());
+    let win = app
+        .get_webview_window("detail")
+        .ok_or("详情窗口尚未初始化")?;
+    let title = if kind == "image" { "图片详情" } else { "文字详情" };
+    win.set_title(&format!("{title} - 共享剪贴板-卢"))
+        .map_err(|e| e.to_string())?;
+    win.emit("open-detail", request).map_err(|e| e.to_string())?;
+    win.show().map_err(|e| e.to_string())?;
+    win.set_focus().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// 详情页面首次加载时主动取当前记录，避免页面尚未注册事件监听时丢失打开请求
+#[tauri::command]
+fn get_clip_detail_request(state: State<AppState>) -> Option<ClipDetailRequest> {
+    state.detail_request.lock().unwrap().clone()
 }
 
 // 另存为前读取原始文件路径，用于确定默认文件名及单文件 / 多文件保存方式
@@ -3837,6 +3881,7 @@ pub fn run() {
             // 启用了安全锁定时：启动即处于锁定状态（各窗口被锁定遮罩覆盖，解锁后可用）
             let start_locked = lock_settings.enabled;
             app.manage(AppState {
+                detail_request: Mutex::new(None),
                 db: Mutex::new(db),
                 config: Mutex::new(config.clone()),
                 config_file: Mutex::new(config_file),
@@ -3992,6 +4037,17 @@ pub fn run() {
                 }
             }
 
+            // 独立详情窗口：关闭改隐藏，保留用户调整后的尺寸和位置
+            if let Some(win) = app.get_webview_window("detail") {
+                let w = win.clone();
+                win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = w.hide();
+                    }
+                });
+            }
+
             // 设置窗口：关闭改隐藏，便于再次快速打开
             if let Some(win) = app.get_webview_window("settings") {
                 let w = win.clone();
@@ -4068,6 +4124,8 @@ pub fn run() {
             set_enabled,
             get_clip_image,
             get_clip_text,
+            open_clip_detail,
+            get_clip_detail_request,
             get_clip_file_paths,
             save_clip_as,
             set_panel_pinned,
