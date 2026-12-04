@@ -466,6 +466,13 @@ body {
 
 /* ---------- 独立文字 / 图片详情窗口（系统边框，可超出主面板并跨屏移动） ---------- */
 
+/* 详情窗口不使用面板背景图，也清掉全局 body 的径向渐变 */
+html.detail-window,
+html.detail-window body {
+  background-color: var(--bg) !important;
+  background-image: none !important;
+}
+
 .detail-app {
   display: flex;
   flex-direction: column;
@@ -558,6 +565,15 @@ body {
   border-radius: 4px;
 }
 
+.detail-content.image,
+.clip-image-stage,
+.clip-image-stage .viewer-container,
+.clip-image-stage .viewer-backdrop,
+.clip-image-stage .viewer-canvas {
+  background-color: #111118 !important;
+  background-image: none !important;
+}
+
 .clip-image-stage {
   flex: 1;
   min-width: 0;
@@ -565,7 +581,6 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #111118;
 }
 
 .clip-image-stage .viewer-container {
