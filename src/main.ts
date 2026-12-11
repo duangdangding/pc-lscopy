@@ -476,6 +476,14 @@ searchEl.addEventListener("input", () => {
   searchTimer = window.setTimeout(() => refresh(), 200);
 });
 
+document.querySelector<HTMLButtonElement>("#btn-sync")!.onclick = async () => {
+  await invoke("open_settings");
+  await emit("open-sync-tab");
+};
+
+document.querySelector<HTMLButtonElement>("#btn-transfer")!.onclick = () =>
+  invoke("open_transfer");
+
 document.querySelector<HTMLButtonElement>("#btn-settings")!.onclick = () =>
   invoke("open_settings");
 

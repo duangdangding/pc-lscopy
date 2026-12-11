@@ -1609,6 +1609,11 @@ async function initAboutTab() {
   if (latestVersionEl.textContent === "尚未检查") runCheck(false);
 }
 
+// 主面板「剪贴板同步」入口：切到设备同步页
+listen("open-sync-tab", () => {
+  document.querySelector<HTMLButtonElement>('.tabs .tab[data-tab="sync"]')?.click();
+});
+
 // 主面板「去更新」横幅跳转：切到关于页
 listen("open-update-tab", () => {
   document.querySelector<HTMLButtonElement>('.tabs .tab[data-tab="about"]')?.click();
