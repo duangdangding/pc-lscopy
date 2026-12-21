@@ -997,6 +997,158 @@ fn set_clipboard_files_safe(app: &AppHandle, paths: &[String], text: &str) -> Re
     }
 }
 
+// ---------- 多选图文合并：HTML 富文本 + 纯文本兜底 ----------
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+// CF_HTML 的四个位置都是相对整个字节流的十进制偏移（含 ASCII 头，不含末尾 NUL）。
+// 统一保留 10 位数字，先用 0 计算头长，再替换为实际偏移，避免手工常量随头长变化失效。
+#[cfg(target_family = "windows")]
+fn cf_html_bytes(fragment: &str) -> Vec<u8> {
+    let document = format!(
+        "<html><body><!--StartFragment-->{fragment}<!--EndFragment--></body></html>"
+    );
+    let header = |start_html, end_html, start_fragment, end_fragment| {
+        format!(
+            "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+        )
+    };
+    let header_len = header(0, 0, 0, 0).len();
+    let fragment_marker = "<!--StartFragment-->";
+    let end_marker = "<!--EndFragment-->";
+    let start_html = header_len;
+    let start_fragment = start_html
+        + document.find(fragment_marker).unwrap_or(0)
+        + fragment_marker.len();
+    let end_fragment = start_html + document.find(end_marker).unwrap_or(document.len());
+    let end_html = start_html + document.len();
+    let mut bytes = header(start_html, end_html, start_fragment, end_fragment).into_bytes();
+    bytes.extend_from_slice(document.as_bytes());
+    bytes.push(0);
+    bytes
+}
+
+// Windows：注册 CF_HTML，并同时写 CF_UNICODETEXT。不要在图文模式额外写 CF_BITMAP/CF_DIB，
+// 否则部分目标会优先选择单张位图而丢掉全部文字；由目标在 HTML 与纯文本之间选择。
+#[cfg(target_family = "windows")]
+fn set_clipboard_rich_platform(html: &str, text: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut std::ffi::c_void;
+    extern "system" {
+        fn OpenClipboard(hwnd: Handle) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(fmt: u32, h: Handle) -> Handle;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+        fn GlobalLock(h: Handle) -> Handle;
+        fn GlobalUnlock(h: Handle) -> i32;
+        fn GlobalFree(h: Handle) -> Handle;
+    }
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+    let format_name: Vec<u16> = std::ffi::OsStr::new("HTML Format")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let html_format = RegisterClipboardFormatW(format_name.as_ptr());
+        if html_format == 0 {
+            return Err("注册 HTML Format 剪贴板格式失败".to_string());
+        }
+        let mut opened = false;
+        for _ in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !opened {
+            return Err("打开剪贴板失败（被其他程序占用）".to_string());
+        }
+        let result = (|| -> Result<(), String> {
+            if EmptyClipboard() == 0 {
+                return Err("清空剪贴板失败".to_string());
+            }
+            let set_bytes = |format: u32, bytes: &[u8]| -> Result<(), String> {
+                let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+                if handle.is_null() {
+                    return Err("GlobalAlloc 失败".to_string());
+                }
+                let ptr = GlobalLock(handle);
+                if ptr.is_null() {
+                    GlobalFree(handle);
+                    return Err("GlobalLock 失败".to_string());
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+                GlobalUnlock(handle);
+                // 成功后句柄归系统所有；失败时仍由本进程释放
+                if SetClipboardData(format, handle).is_null() {
+                    GlobalFree(handle);
+                    return Err("SetClipboardData 失败".to_string());
+                }
+                Ok(())
+            };
+            set_bytes(html_format, &cf_html_bytes(html))
+                .map_err(|e| format!("写入 HTML 图文格式失败: {e}"))?;
+            let mut wide: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
+            wide.push(0);
+            let text_bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            set_bytes(CF_UNICODETEXT, text_bytes)
+                .map_err(|e| format!("写入纯文本兜底失败: {e}"))?;
+            Ok(())
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_clipboard_rich_platform(html: &str, text: &str) -> Result<(), String> {
+    if mac_front::set_html(html, text) {
+        Ok(())
+    } else {
+        Err("写入 NSPasteboard 图文格式失败".to_string())
+    }
+}
+
+#[cfg(not(any(target_family = "windows", target_os = "macos")))]
+fn set_clipboard_rich_platform(_html: &str, _text: &str) -> Result<(), String> {
+    Err("当前平台不支持图文合并粘贴".to_string())
+}
+
+fn set_clipboard_rich_safe(app: &AppHandle, html: String, text: String) -> Result<(), String> {
+    let _guard = CLIPBOARD_LOCK.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(set_clipboard_rich_platform(&html, &text));
+        })
+        .map_err(|e| format!("调度主线程失败: {e}"))?;
+        rx.recv().map_err(|_| "主线程写剪贴板无响应".to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        set_clipboard_rich_platform(&html, &text)
+    }
+}
+
 // ---------- Windows 原生图片兜底 ----------
 // 有些截图软件只写 CF_BITMAP / CF_DIB，arboard 读不到，这里直接走 Win32 取图
 
@@ -2205,6 +2357,29 @@ mod mac_front {
         })
     }
 
+    /// 图文合并：现代 public.html 与 legacy NSHTMLPboardType 同时提供，纯文本作为兜底。
+    /// 不额外声明公共位图类型，避免目标只取最后一张图而忽略 HTML 中的文字和其他图片。
+    pub fn set_html(html: &str, text: &str) -> bool {
+        with_pool(|| unsafe {
+            let pb: Id = msg0(class("NSPasteboard"), sel("generalPasteboard"));
+            if pb.is_null() {
+                return false;
+            }
+            let t_html = ns_string("public.html");
+            let t_legacy_html = ns_string("NSHTMLPboardType");
+            let t_str = ns_string("NSStringPboardType");
+            let types = ns_array(&[t_html, t_legacy_html, t_str]);
+            msg2::<i64, Id, Id>(pb, sel("declareTypes:owner:"), types, std::ptr::null_mut());
+            let html_obj = ns_string(html);
+            let ok_html = msg2::<bool, Id, Id>(pb, sel("setString:forType:"), html_obj, t_html);
+            let ok_legacy =
+                msg2::<bool, Id, Id>(pb, sel("setString:forType:"), html_obj, t_legacy_html);
+            let ok_text =
+                msg2::<bool, Id, Id>(pb, sel("setString:forType:"), ns_string(text), t_str);
+            (ok_html || ok_legacy) && ok_text
+        })
+    }
+
     /// 读取剪贴板中的文件路径列表（访达 ⌘C 拷贝文件/文件夹）。
     /// NSFilenamesPboardType 与现代 NSPasteboardTypeFileURL 由系统自动互转。
     pub fn copied_files() -> Option<Vec<String>> {
@@ -2400,8 +2575,9 @@ fn paste_clip(state: State<AppState>, app: AppHandle, id: i64) -> Result<(), Str
     Ok(())
 }
 
-// 多选合并粘贴：按前端传入的列表顺序取完整文字，文件记录取完整路径文本，
-// 各条之间插入一个换行。图片无法表示为文字，明确报错而不是静默丢项。
+// 多选合并粘贴：按前端传入的列表顺序保留完整文字 / 文件路径 / 图片。
+// 含图片时同时生成 HTML 图文与带 [图片] 占位的纯文本，由粘贴目标自行选择能处理的格式；
+// 纯文字选择仍走原来的纯文本链路，避免 HTML 格式改变既有目标应用的行为。
 #[tauri::command]
 fn paste_clips_text(
     state: State<AppState>,
@@ -2412,31 +2588,56 @@ fn paste_clips_text(
         return Err("请先选择要合并的记录".to_string());
     }
     let mut texts = Vec::with_capacity(ids.len());
+    let mut html = String::new();
+    let mut has_images = false;
     {
         let db = state.db.lock().unwrap();
         let mut stmt = db
-            .prepare("SELECT kind, content FROM clips WHERE id=?1")
+            .prepare("SELECT kind, content, image FROM clips WHERE id=?1")
             .map_err(|e| e.to_string())?;
         for id in ids {
-            let (kind, content) = stmt
+            let (kind, content, png) = stmt
                 .query_row(params![id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
                 })
                 .map_err(|_| format!("记录不存在或已被删除: {id}"))?;
             match kind.as_str() {
-                "text" | "file" => texts.push(content.unwrap_or_default()),
-                "image" => return Err("图片不支持合并为文字，请取消勾选图片".to_string()),
+                "text" | "file" => {
+                    let text = content.unwrap_or_default();
+                    html.push_str(&format!(
+                        "<div style=\"white-space:pre-wrap;word-break:break-all\">{}</div>",
+                        escape_html(&text)
+                    ));
+                    texts.push(text);
+                }
+                "image" => {
+                    let png = png.ok_or_else(|| format!("图片数据为空: {id}"))?;
+                    has_images = true;
+                    html.push_str(&format!(
+                        "<div><img alt=\"[图片]\" style=\"max-width:100%\" src=\"data:image/png;base64,{}\"></div>",
+                        B64.encode(png)
+                    ));
+                    texts.push("[图片]".to_string());
+                }
                 _ => return Err(format!("不支持的记录类型: {kind}")),
             }
         }
     }
     let count = texts.len();
     let text = texts.join("\n");
-    // 全部记录校验通过后再隐藏面板；有图片 / 已删除记录时错误能直接显示在面板上
+    // 全部记录与图片校验通过后再隐藏面板，错误能直接显示在面板上
     if !state.panel_pinned.load(Ordering::SeqCst) {
         hide_panel_and_yield_focus(&app);
     }
-    set_clipboard_text_safe(&app, text)?;
+    if has_images {
+        set_clipboard_rich_safe(&app, html, text)?;
+    } else {
+        set_clipboard_text_safe(&app, text)?;
+    }
     *state.paste_file_mode.lock().unwrap() = false;
     *state.paste_pending.lock().unwrap() = true;
     if state.paste_running.swap(true, Ordering::SeqCst) {
