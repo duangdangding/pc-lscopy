@@ -3,7 +3,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { applyAppearance, applyWindowEffect, applyWindowBackground, AppConfig, DEFAULT_HOTKEY, formatHotkey, isMac, loadConfig, watchTabsFade } from "./config";
-import { alertDialog, confirmDialog } from "./confirm";
+import { alertDialog, choiceDialog, confirmDialog } from "./confirm";
 import { initLockGuard } from "./lock";
 import { icons } from "./icons";
 import { autoCheckEnabled, checkUpdate } from "./updater";
@@ -30,13 +30,17 @@ const emptyEl = document.querySelector<HTMLDivElement>("#empty")!;
 const searchEl = document.querySelector<HTMLInputElement>("#search")!;
 const hintEl = document.querySelector<HTMLDivElement>("#hint")!;
 const tabsEl = document.querySelector<HTMLElement>("#tabs")!;
+const multiBarEl = document.querySelector<HTMLDivElement>("#multi-bar")!;
+const multiCountEl = document.querySelector<HTMLSpanElement>("#multi-count")!;
+const multiPinEl = document.querySelector<HTMLButtonElement>("#multi-pin")!;
 // 标签过多溢出时，右侧渐变遮罩提示可横向滚动
 watchTabsFade(tabsEl);
 
 let keyword = "";
 let searchTimer: number | undefined;
 let clips: Clip[] = [];
-let selected = 0;
+let selected = 0; // 键盘 / 鼠标所在的当前条目
+const checkedIds = new Set<number>(); // 多选条目；与当前条目 selected 相互独立
 let config: AppConfig | null = null;
 
 // 主面板始终在背景应用范围内（设置/互传文件窗口各有开关，见 config.ts）
@@ -75,6 +79,7 @@ tabsEl.querySelectorAll<HTMLButtonElement>(".tab").forEach((btn) => {
   btn.onclick = () => {
     if (btn.dataset.tab === activeTab) return;
     activeTab = (btn.dataset.tab as TabKey) || "all";
+    checkedIds.clear(); // 切换筛选范围时取消多选，避免操作不可见记录
     tabsEl.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
     btn.classList.add("active");
     refresh();
@@ -175,9 +180,40 @@ function renderPreview(el: HTMLElement, c: Clip) {
 
 function updateHint() {
   const hk = formatHotkey(config?.hotkey || DEFAULT_HOTKEY);
+  if (checkedIds.size) {
+    hintEl.textContent = `已选 ${checkedIds.size} 条 · 空格 选择/取消 · Enter 合并粘贴 · Delete 删除 · Esc 取消多选`;
+    return;
+  }
   hintEl.textContent = panelPinned
-    ? `📌 已钉住 · Enter 粘贴不隐藏 · Esc 清空/关闭 · ${hk} 呼出/隐藏`
-    : `↑↓ 选择 · Enter 粘贴 · Esc 清空/关闭 · 右键仅复制 · ${hk} 呼出/隐藏`;
+    ? `📌 已钉住 · ↑↓ 选择 · 空格 多选 · Enter 粘贴 · Esc 关闭 · ${hk} 呼出/隐藏`
+    : `↑↓ 选择 · 空格 多选 · Enter 粘贴 · Esc 清空/关闭 · 右键仅复制 · ${hk} 呼出/隐藏`;
+}
+
+function updateMultiBar() {
+  const selectedClips = clips.filter((c) => checkedIds.has(c.id));
+  multiBarEl.hidden = selectedClips.length === 0;
+  multiCountEl.textContent = `已选 ${selectedClips.length} 条`;
+  const allPinned = selectedClips.length > 0 && selectedClips.every((c) => c.pinned);
+  multiPinEl.textContent = allPinned ? "取消置顶" : "置顶";
+  multiPinEl.title = allPinned ? "取消选中记录的置顶" : "将选中记录全部置顶";
+  updateHint();
+}
+
+function clearChecked() {
+  if (!checkedIds.size) return;
+  checkedIds.clear();
+  applySelection();
+}
+
+function toggleChecked(c: Clip) {
+  if (checkedIds.has(c.id)) checkedIds.delete(c.id);
+  else checkedIds.add(c.id);
+  applySelection();
+}
+
+function checkedClips(): Clip[] {
+  // 合并顺序与当前列表一致（置顶优先，其次按时间倒序），不是勾选先后顺序
+  return clips.filter((c) => checkedIds.has(c.id));
 }
 
 // 空列表提示：无搜索词时引导复制（快捷键按平台显示，mac 为 ⌘C），有搜索词时提示无匹配
@@ -238,9 +274,15 @@ document.querySelectorAll<HTMLElement>(".resize-handle").forEach((el) => {
 function applySelection() {
   const items = listEl.querySelectorAll<HTMLDivElement>(".clip-item");
   items.forEach((el, i) => {
+    const c = clips[i];
+    const checked = !!c && checkedIds.has(c.id);
     el.classList.toggle("selected", i === selected);
+    el.classList.toggle("multi-selected", checked);
+    const checkbox = el.querySelector<HTMLInputElement>(".clip-check input");
+    if (checkbox) checkbox.checked = checked;
     if (i === selected) el.scrollIntoView({ block: "nearest" });
   });
+  updateMultiBar();
 }
 
 async function refresh(keepSelection = false) {
@@ -248,6 +290,11 @@ async function refresh(keepSelection = false) {
     keyword: keyword.trim() || null,
   });
   clips = all.filter(matchTab).slice(0, TAB_LIMITS[activeTab]);
+  // 删除 / 同步等外部刷新后剔除已不存在的多选项，绝不对不可见记录做批量操作
+  const visibleIds = new Set(clips.map((c) => c.id));
+  for (const id of checkedIds) {
+    if (!visibleIds.has(id)) checkedIds.delete(id);
+  }
   updateTabCounts(all);
   emptyEl.style.display = clips.length ? "none" : "block";
   updateEmpty();
@@ -263,6 +310,25 @@ async function refresh(keepSelection = false) {
   clips.forEach((c, idx) => {
     const item = document.createElement("div");
     item.className = "clip-item" + (c.pinned ? " pinned" : "");
+    item.dataset.clipId = String(c.id);
+
+    const checkLabel = document.createElement("label");
+    checkLabel.className = "clip-check";
+    checkLabel.title = "多选（空格）";
+    checkLabel.onclick = (e) => e.stopPropagation();
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = checkedIds.has(c.id);
+    checkbox.setAttribute("aria-label", `选择第 ${idx + 1} 条记录`);
+    checkbox.onchange = () => {
+      selected = idx;
+      toggleChecked(c);
+      listEl.focus({ preventScroll: true });
+    };
+    checkLabel.appendChild(checkbox);
+
+    const content = document.createElement("div");
+    content.className = "clip-content";
 
     const body = document.createElement("div");
     body.className = "clip-body";
@@ -396,11 +462,14 @@ async function refresh(keepSelection = false) {
     meta.appendChild(left);
     meta.appendChild(actions);
 
-    item.appendChild(body);
-    item.appendChild(meta);
+    content.appendChild(body);
+    content.appendChild(meta);
+    item.appendChild(checkLabel);
+    item.appendChild(content);
 
     // 点击粘贴：文件条目默认「粘贴文件」，其余类型粘贴文本/图片
     item.onclick = () => {
+      listEl.focus({ preventScroll: true });
       if (c.kind === "file") {
         invoke("paste_clip_file", { id: c.id }).catch((err) =>
           alertDialog(`粘贴文件失败: ${err}`)
@@ -432,8 +501,85 @@ async function refresh(keepSelection = false) {
   applySelection();
 }
 
-// ---------- 键盘导航：↑↓ 选择，Enter 粘贴，Esc 关闭 ----------
+// ---------- 多选：合并粘贴 / 批量置顶 / 批量删除 ----------
+async function pasteChecked() {
+  const chosen = checkedClips();
+  if (!chosen.length) return;
+  try {
+    await invoke("paste_clips_text", { ids: chosen.map((c) => c.id) });
+  } catch (err) {
+    await alertDialog(`合并粘贴失败: ${err}`);
+  }
+}
+
+async function pinChecked() {
+  const chosen = checkedClips();
+  if (!chosen.length) return;
+  const pinned = !chosen.every((c) => c.pinned);
+  try {
+    await invoke("set_clips_pinned", {
+      ids: chosen.map((c) => c.id),
+      pinned,
+    });
+    await refresh(true);
+  } catch (err) {
+    await alertDialog(`${pinned ? "置顶" : "取消置顶"}失败: ${err}`);
+  }
+}
+
+async function deleteChecked() {
+  const chosen = checkedClips();
+  if (!chosen.length) return;
+  const pinnedCount = chosen.filter((c) => c.pinned).length;
+  let targets = chosen;
+  let includePinned = false;
+
+  if (pinnedCount > 0) {
+    // 范围内有置顶记录时必须保留「取消」独立语义，并允许只删非置顶
+    const choice = await choiceDialog(
+      `选中的 ${chosen.length} 条记录中有 ${pinnedCount} 条已置顶，如何删除？`,
+      [
+        { value: "cancel", text: "取消" },
+        { value: "nonpinned", text: "只删非置顶" },
+        { value: "all", text: "连同置顶删除", kind: "danger" },
+      ]
+    );
+    if (!choice || choice === "cancel") return;
+    includePinned = choice === "all";
+    if (!includePinned) targets = chosen.filter((c) => !c.pinned);
+  } else if (!(await confirmDialog(`确定删除选中的 ${chosen.length} 条记录吗？`, { okText: "删除", okKind: "danger" }))) {
+    return;
+  }
+
+  if (!targets.length) return;
+  try {
+    await invoke("delete_clips", {
+      ids: targets.map((c) => c.id),
+      includePinned,
+    });
+    await refresh(true); // 保留未删除的置顶项多选状态
+  } catch (err) {
+    await alertDialog(`批量删除失败: ${err}`);
+  }
+}
+
+document.querySelector<HTMLButtonElement>("#multi-paste")!.onclick = pasteChecked;
+document.querySelector<HTMLButtonElement>("#multi-delete")!.onclick = deleteChecked;
+document.querySelector<HTMLButtonElement>("#multi-clear")!.onclick = () => {
+  clearChecked();
+  listEl.focus({ preventScroll: true });
+};
+multiPinEl.onclick = pinChecked;
+
+// ---------- 键盘导航：↑↓ 选择，空格多选，Enter 粘贴/合并，Delete 批量删除，Esc 关闭 ----------
 document.addEventListener("keydown", async (e) => {
+  if (e.defaultPrevented || document.querySelector(".confirm-overlay")) return;
+  const lock = document.querySelector<HTMLElement>(".lock-overlay");
+  if (lock && !lock.hidden) return;
+  const target = e.target as HTMLElement | null;
+  const onButton = !!target?.closest("button");
+  const onEditable = !!target?.closest("textarea, [contenteditable='true']");
+
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     if (!clips.length) return;
@@ -442,8 +588,25 @@ document.addEventListener("keydown", async (e) => {
         ? Math.min(selected + 1, clips.length - 1)
         : Math.max(selected - 1, 0);
     applySelection();
-  } else if (e.key === "Enter") {
+    // 搜索后按方向键即进入列表键盘模式，随后空格用于多选而不是输入关键词
+    listEl.focus({ preventScroll: true });
+  } else if (e.key === " " || e.code === "Space") {
+    // 按钮 / 复选框保留原生空格行为；搜索框已有内容时允许输入含空格的关键词。
+    // 搜索框为空时直接多选，保证面板刚唤起就能只用键盘完成操作。
+    if (onButton || onEditable) return;
+    if (target instanceof HTMLInputElement && (target !== searchEl || searchEl.value.length > 0)) return;
     e.preventDefault();
+    const c = clips[selected];
+    if (!c) return;
+    toggleChecked(c);
+    listEl.focus({ preventScroll: true });
+  } else if (e.key === "Enter") {
+    if (onButton) return; // 焦点在按钮上时只触发按钮本身，避免重复粘贴 / 删除
+    e.preventDefault();
+    if (checkedIds.size) {
+      await pasteChecked();
+      return;
+    }
     const c = clips[selected];
     if (!c) return;
     // 与点击一致：文件条目回车 = 粘贴文件
@@ -456,8 +619,16 @@ document.addEventListener("keydown", async (e) => {
     } else {
       await invoke("paste_clip", { id: c.id });
     }
+  } else if (e.key === "Delete" && checkedIds.size) {
+    if (onEditable || target instanceof HTMLInputElement) return;
+    e.preventDefault();
+    await deleteChecked();
   } else if (e.key === "Escape") {
     e.preventDefault();
+    if (checkedIds.size) {
+      clearChecked();
+      return;
+    }
     // 有搜索词时第一次 Esc 只清空搜索，再按才关闭面板
     if (searchEl.value) {
       searchEl.value = "";
@@ -472,6 +643,7 @@ document.addEventListener("keydown", async (e) => {
 
 searchEl.addEventListener("input", () => {
   keyword = searchEl.value;
+  clearChecked(); // 搜索会改变可见范围，先取消多选，避免误操作不可见记录
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => refresh(), 200);
 });
@@ -498,6 +670,7 @@ listen("clip-added", () => refresh(true));
 listen("panel-shown", () => {
   searchEl.value = "";
   keyword = "";
+  checkedIds.clear(); // 每次唤起都是新的操作上下文，不沿用上次多选
   // 标记下一次刷新可播入场动画；refresh 里会比对内容签名，没变则不播
   animateOnNextRender = true;
   refresh();

@@ -1805,6 +1805,32 @@ fn toggle_pin(state: State<AppState>, id: i64) -> Result<bool, String> {
     Ok(pinned != 0)
 }
 
+// 多选批量置顶 / 取消置顶：由前端明确传入目标状态，混合选择时不会逐项反转
+#[tauri::command]
+fn set_clips_pinned(
+    state: State<AppState>,
+    app: AppHandle,
+    ids: Vec<i64>,
+    pinned: bool,
+) -> Result<i64, String> {
+    let mut affected = 0;
+    {
+        let mut db = state.db.lock().unwrap();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            affected += tx
+                .execute(
+                    "UPDATE clips SET pinned = ?2 WHERE id = ?1",
+                    params![id, pinned],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("clip-added", ());
+    Ok(affected as i64)
+}
+
 fn set_clipboard_by_id(state: &AppState, id: i64) -> Result<(), String> {
     let (kind, content, img) = {
         let db = state.db.lock().unwrap();
@@ -1861,6 +1887,30 @@ fn set_clipboard_by_id_safe(app: &AppHandle, id: i64) -> Result<(), String> {
     {
         let st = app.state::<AppState>();
         set_clipboard_by_id(&st, id)
+    }
+}
+
+// 多选合并后的完整文本写剪贴板：与单条写入共用同一把剪贴板锁；
+// macOS 同样切到主线程，避免 NSPasteboard 与监听线程竞争。
+fn set_clipboard_text_safe(app: &AppHandle, text: String) -> Result<(), String> {
+    let _guard = CLIPBOARD_LOCK.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let result = Clipboard::new()
+                .map_err(|e| e.to_string())
+                .and_then(|mut cb| cb.set_text(text).map_err(|e| e.to_string()));
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("调度主线程失败: {e}"))?;
+        rx.recv().map_err(|_| "主线程写剪贴板无响应".to_string())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(text).map_err(|e| e.to_string())
     }
 }
 
@@ -2350,6 +2400,53 @@ fn paste_clip(state: State<AppState>, app: AppHandle, id: i64) -> Result<(), Str
     Ok(())
 }
 
+// 多选合并粘贴：按前端传入的列表顺序取完整文字，文件记录取完整路径文本，
+// 各条之间插入一个换行。图片无法表示为文字，明确报错而不是静默丢项。
+#[tauri::command]
+fn paste_clips_text(
+    state: State<AppState>,
+    app: AppHandle,
+    ids: Vec<i64>,
+) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Err("请先选择要合并的记录".to_string());
+    }
+    let mut texts = Vec::with_capacity(ids.len());
+    {
+        let db = state.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT kind, content FROM clips WHERE id=?1")
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            let (kind, content) = stmt
+                .query_row(params![id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|_| format!("记录不存在或已被删除: {id}"))?;
+            match kind.as_str() {
+                "text" | "file" => texts.push(content.unwrap_or_default()),
+                "image" => return Err("图片不支持合并为文字，请取消勾选图片".to_string()),
+                _ => return Err(format!("不支持的记录类型: {kind}")),
+            }
+        }
+    }
+    let count = texts.len();
+    let text = texts.join("\n");
+    // 全部记录校验通过后再隐藏面板；有图片 / 已删除记录时错误能直接显示在面板上
+    if !state.panel_pinned.load(Ordering::SeqCst) {
+        hide_panel_and_yield_focus(&app);
+    }
+    set_clipboard_text_safe(&app, text)?;
+    *state.paste_file_mode.lock().unwrap() = false;
+    *state.paste_pending.lock().unwrap() = true;
+    if state.paste_running.swap(true, Ordering::SeqCst) {
+        return Ok(count);
+    }
+    let app2 = app.clone();
+    std::thread::spawn(move || paste_worker(app2));
+    Ok(count)
+}
+
 // 「粘贴文件」：把文件列表以 文件格式+纯文本路径 双格式写入剪贴板再模拟粘贴。
 // 聊天发送框/资源管理器/访达拿到文件本身；不支持文件的目标（文本框）拿到完整路径，
 // 即「粘贴不成功就粘贴地址」的兜底由双格式自动完成，无需检测粘贴结果。
@@ -2590,6 +2687,33 @@ fn delete_clip(state: State<AppState>, app: AppHandle, id: i64) -> Result<(), St
     drop(db);
     let _ = app.emit("clip-added", ());
     Ok(())
+}
+
+// 多选批量删除：include_pinned=false 时数据库再次拦截置顶项，不能仅靠前端过滤
+#[tauri::command]
+fn delete_clips(
+    state: State<AppState>,
+    app: AppHandle,
+    ids: Vec<i64>,
+    include_pinned: bool,
+) -> Result<i64, String> {
+    ignore_current_clipboard(&state);
+    let mut affected = 0;
+    {
+        let mut db = state.db.lock().unwrap();
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            affected += tx
+                .execute(
+                    "DELETE FROM clips WHERE id=?1 AND (?2 = 1 OR pinned = 0)",
+                    params![id, include_pinned],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("clip-added", ());
+    Ok(affected as i64)
 }
 
 #[tauri::command]
@@ -4094,13 +4218,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_clips,
             toggle_pin,
+            set_clips_pinned,
             copy_clip,
             paste_clip,
+            paste_clips_text,
             paste_clip_file,
             hide_panel,
             count_pinned_in_range,
             delete_range,
             delete_clip,
+            delete_clips,
             get_config,
             save_config,
             set_window_effect,

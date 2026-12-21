@@ -165,6 +165,32 @@ body {
   font-size: calc(var(--app-font-size) - 1px);
 }
 
+/* 多选操作条：仅有多选项时显示；按钮不压缩，窄窗口可横向滚动 */
+.multi-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin: 8px 10px 0;
+  padding: 7px 8px;
+  overflow-x: auto;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-item));
+}
+
+.multi-count {
+  margin-right: auto;
+  color: var(--accent);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.multi-bar .btn {
+  flex-shrink: 0;
+}
+
 .clip-list {
   flex: 1;
   overflow-y: auto;
@@ -186,7 +212,14 @@ body {
   background: var(--text-dim);
 }
 
+.clip-list:focus {
+  outline: none;
+}
+
 .clip-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
   background: var(--bg-item);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -212,6 +245,37 @@ body {
 
 .clip-item.pinned {
   border-left: 3px solid var(--accent);
+}
+
+.clip-item.multi-selected {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-item));
+}
+
+.clip-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 20px;
+  min-height: 22px;
+  cursor: pointer;
+}
+
+.clip-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+
+.clip-check input:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.clip-content {
+  flex: 1;
+  min-width: 0;
 }
 
 .clip-text {
@@ -1740,7 +1804,8 @@ input[type="color"]:disabled {
   background: color-mix(in srgb, var(--bg-item) 72%, transparent);
 }
 :root[data-bg="on"] .clip-item:hover,
-:root[data-bg="on"] .clip-item.selected {
+:root[data-bg="on"] .clip-item.selected,
+:root[data-bg="on"] .clip-item.multi-selected {
   background: color-mix(in srgb, var(--bg-item-hover) 82%, transparent);
 }
 :root[data-bg="on"] .empty {
