@@ -320,6 +320,7 @@ struct Clip {
     kind: String,              // "text" | "image" | "file"
     category: String,          // "text" | "image" | "video" | "office" | "file"
     preview: String,           // 文字截断预览 / "[图片 WxH]" / "📄 文件名"
+    text_preview: Option<String>, // 图文记录的文字截断预览；其他类型为 None
     image_b64: Option<String>, // 图片的 PNG base64
     url: Option<String>,       // 内容中的第一个网址
     pinned: bool,
@@ -434,6 +435,15 @@ pub(crate) fn now_secs() -> i64 {
 pub(crate) fn hash_bytes(data: &[u8]) -> u64 {
     let mut h = DefaultHasher::new();
     data.hash(&mut h);
+    h.finish()
+}
+
+// 图文记录使用独立组合哈希，避免与相同文字或相同图片的单一类型记录互相去重。
+pub(crate) fn hash_image_text(text: &str, png: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    "lscopy:image+text:v1".hash(&mut h);
+    text.hash(&mut h);
+    png.hash(&mut h);
     h.finish()
 }
 
@@ -662,7 +672,8 @@ fn backfill_hashes(conn: &Connection) {
         .unwrap_or_default();
     for (id, content, image) in rows {
         let h = match (&content, &image) {
-            (Some(t), _) => hash_bytes(t.as_bytes()),
+            (Some(t), Some(b)) => hash_image_text(t, b),
+            (Some(t), None) => hash_bytes(t.as_bytes()),
             (None, Some(b)) => hash_bytes(b),
             _ => continue,
         };
@@ -1133,20 +1144,24 @@ fn set_clipboard_rich_platform(_html: &str, _text: &str) -> Result<(), String> {
 
 fn set_clipboard_rich_safe(app: &AppHandle, html: String, text: String) -> Result<(), String> {
     let _guard = CLIPBOARD_LOCK.lock().unwrap();
+    let text_hash = hash_bytes(text.as_bytes());
     #[cfg(target_os = "macos")]
-    {
+    let result = {
         let (tx, rx) = std::sync::mpsc::channel();
         app.run_on_main_thread(move || {
             let _ = tx.send(set_clipboard_rich_platform(&html, &text));
         })
         .map_err(|e| format!("调度主线程失败: {e}"))?;
         rx.recv().map_err(|_| "主线程写剪贴板无响应".to_string())?
-    }
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        set_clipboard_rich_platform(&html, &text)
+    let result = set_clipboard_rich_platform(&html, &text);
+    if result.is_ok() {
+        // 富文本只写 HTML + 纯文本，监听线程下轮只能读到文字；标记为已见，
+        // 避免再次粘贴图文时额外生成一条纯文字历史。
+        *app.state::<AppState>().last_seen.lock().unwrap() = text_hash;
     }
+    result
 }
 
 // ---------- Windows 原生图片兜底 ----------
@@ -1461,13 +1476,18 @@ fn is_excluded(cfg: &AppConfig) -> bool {
 enum Cand {
     Text(String, u64),
     Image(Vec<u8>, u32, u32, u64),
+    // 同一次复制同时提供文字和图片时保存为一条图文记录，避免先读到文字就丢掉图片
+    ImageText(String, Vec<u8>, u32, u32, u64),
     File(String, u64),
 }
 
 impl Cand {
     fn hash(&self) -> u64 {
         match self {
-            Cand::Text(_, h) | Cand::Image(_, _, _, h) | Cand::File(_, h) => *h,
+            Cand::Text(_, h)
+            | Cand::Image(_, _, _, h)
+            | Cand::ImageText(_, _, _, _, h)
+            | Cand::File(_, h) => *h,
         }
     }
 }
@@ -1481,20 +1501,30 @@ fn read_clipboard(cb: &mut Clipboard) -> Option<Cand> {
         let h = hash_bytes(joined.as_bytes());
         return Some(Cand::File(joined, h));
     }
-    if let Ok(text) = cb.get_text() {
-        let text = text.trim_end_matches('\0').to_string();
-        if !text.is_empty() {
-            let h = hash_bytes(text.as_bytes());
-            return Some(Cand::Text(text, h));
-        }
-    }
+    // 不能在读到文字后立即返回：Word、网页、聊天软件等常同时提供文字与位图。
+    let text = cb
+        .get_text()
+        .ok()
+        .map(|t| t.trim_end_matches('\0').to_string())
+        .filter(|t| !t.is_empty());
     if let Some((png, w, hgt)) = read_image(cb) {
         if png.len() <= 20 * 1024 * 1024 {
+            if let Some(text) = text.as_ref() {
+                let h = hash_image_text(text, &png);
+                return Some(Cand::ImageText(text.clone(), png, w, hgt, h));
+            }
             let h = hash_bytes(&png);
             return Some(Cand::Image(png, w, hgt, h));
         }
-        // 图片超过 20MB 上限，放弃本轮（不再尝试文件，避免把大图路径当文件记录）
-        return None;
+        // 图片超过 20MB 上限时仍保留可用的文字；没有文字则放弃本轮，
+        // 不再尝试文件，避免把大图路径当文件记录。
+        let text = text?;
+        let h = hash_bytes(text.as_bytes());
+        return Some(Cand::Text(text, h));
+    }
+    if let Some(text) = text {
+        let h = hash_bytes(text.as_bytes());
+        return Some(Cand::Text(text, h));
     }
     clipboard_files().map(|files| {
         let joined = files.join("\n");
@@ -1590,6 +1620,15 @@ fn start_watcher(app: AppHandle) {
                 Cand::Image(png, w, hgt, h) => {
                     store_clip(&db, "image", None, Some(png), Some(*w), Some(*hgt), *h)
                 }
+                Cand::ImageText(text, png, w, hgt, h) => store_clip(
+                    &db,
+                    "image",
+                    Some(text),
+                    Some(png),
+                    Some(*w),
+                    Some(*hgt),
+                    *h,
+                ),
                 Cand::File(joined, h) => store_clip(&db, "file", Some(joined), None, None, None, *h),
             };
             if changed {
@@ -1602,6 +1641,10 @@ fn start_watcher(app: AppHandle) {
                         relay::push_local_text(&state, text, *h);
                     }
                     Cand::Image(png, w, hgt, h) => {
+                        drop(db);
+                        relay::push_local_image(&state, png, *w, *hgt, *h);
+                    }
+                    Cand::ImageText(_, png, w, hgt, h) => {
                         drop(db);
                         relay::push_local_image(&state, png, *w, *hgt, *h);
                     }
@@ -1698,6 +1741,14 @@ fn list_clips(state: State<AppState>, keyword: Option<String>) -> Vec<Clip> {
         let h: Option<u32> = row.get(4)?;
         let url = content.as_deref().and_then(first_url);
         let category = category_of(&kind, content.as_deref()).to_string();
+        let text_preview: Option<String> = if kind == "image" {
+            content
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| t.chars().take(300).collect())
+        } else {
+            None
+        };
         let preview = if kind == "image" {
             format!("[图片 {}x{}]", w.unwrap_or(0), h.unwrap_or(0))
         } else if kind == "file" {
@@ -1722,7 +1773,7 @@ fn list_clips(state: State<AppState>, keyword: Option<String>) -> Vec<Clip> {
             t.chars().take(300).collect()
         };
         let match_ranges = match kw_raw {
-            Some(k) => match_ranges(&preview, k),
+            Some(k) => match_ranges(text_preview.as_deref().unwrap_or(&preview), k),
             None => vec![],
         };
         Ok(Clip {
@@ -1730,6 +1781,7 @@ fn list_clips(state: State<AppState>, keyword: Option<String>) -> Vec<Clip> {
             category,
             kind,
             preview,
+            text_preview,
             image_b64: None, // 列表不携带图片数据
             url,
             pinned: row.get::<_, i64>(5)? != 0,
@@ -1999,13 +2051,27 @@ fn set_clipboard_by_id(state: &AppState, id: i64) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?
     };
-    let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
     if kind == "image" {
         let png = img.ok_or("empty image")?;
+        if let Some(text) = content.filter(|t| !t.is_empty()) {
+            // 图文记录写 HTML + 纯文本：支持富文本的目标保留图片与文字，
+            // 纯文本目标仍能粘贴文字；不要再额外写位图让目标只取图片。
+            let html = format!(
+                "<div style=\"white-space:pre-wrap;word-break:break-all\">{}</div><div><img alt=\"[图片]\" style=\"max-width:100%\" src=\"data:image/png;base64,{}\"></div>",
+                escape_html(&text),
+                B64.encode(png)
+            );
+            let result = set_clipboard_rich_platform(&html, &text);
+            if result.is_ok() {
+                *state.last_seen.lock().unwrap() = hash_bytes(text.as_bytes());
+            }
+            return result;
+        }
         let dynimg = image::load_from_memory(&png)
             .map_err(|e| e.to_string())?
             .to_rgba8();
         let (w, h) = dynimg.dimensions();
+        let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
         cb.set_image(arboard::ImageData {
             width: w as usize,
             height: h as usize,
@@ -2014,6 +2080,7 @@ fn set_clipboard_by_id(state: &AppState, id: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     } else {
         let text = content.unwrap_or_default();
+        let mut cb = Clipboard::new().map_err(|e| e.to_string())?;
         cb.set_text(text.clone()).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -2617,11 +2684,23 @@ fn paste_clips_text(
                 "image" => {
                     let png = png.ok_or_else(|| format!("图片数据为空: {id}"))?;
                     has_images = true;
+                    let text = content.unwrap_or_default();
+                    if !text.is_empty() {
+                        html.push_str(&format!(
+                            "<div style=\"white-space:pre-wrap;word-break:break-all\">{}</div>",
+                            escape_html(&text)
+                        ));
+                    }
                     html.push_str(&format!(
                         "<div><img alt=\"[图片]\" style=\"max-width:100%\" src=\"data:image/png;base64,{}\"></div>",
                         B64.encode(png)
                     ));
-                    texts.push("[图片]".to_string());
+                    // 图文记录仍只算一个选中项；纯文本兜底同时保留文字与图片占位。
+                    texts.push(if text.is_empty() {
+                        "[图片]".to_string()
+                    } else {
+                        format!("{text}\n[图片]")
+                    });
                 }
                 _ => return Err(format!("不支持的记录类型: {kind}")),
             }
@@ -3392,7 +3471,8 @@ fn import_clips(state: State<AppState>, path: String) -> Result<i64, String> {
             None => None,
         };
         let h = match (&c.content, &img) {
-            (Some(t), _) => hash_bytes(t.as_bytes()),
+            (Some(t), Some(b)) => hash_image_text(t, b),
+            (Some(t), None) => hash_bytes(t.as_bytes()),
             (None, Some(b)) => hash_bytes(b),
             _ => 0,
         };

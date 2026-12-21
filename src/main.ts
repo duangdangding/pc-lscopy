@@ -18,6 +18,7 @@ interface Clip {
   kind: string; // "text" | "image" | "file"
   category: string; // 后端分类："text" | "image" | "video" | "office" | "file"
   preview: string;
+  text_preview: string | null; // 图文记录的文字预览；纯图片为 null
   image_b64: string | null;
   url: string | null;
   pinned: boolean;
@@ -158,13 +159,13 @@ function fmtTime(ts: number): string {
 }
 
 // 渲染预览文本：有搜索命中区间时把命中片段包进 <mark> 高亮（区间是码点索引，用 Array.from 对齐）
-function renderPreview(el: HTMLElement, c: Clip) {
+function renderPreview(el: HTMLElement, c: Clip, text = c.preview) {
   const ranges = c.match_ranges;
   if (!ranges || !ranges.length) {
-    el.textContent = c.preview;
+    el.textContent = text;
     return;
   }
-  const chars = Array.from(c.preview);
+  const chars = Array.from(text);
   let cur = 0;
   for (const [s, e] of ranges) {
     if (s > cur) el.append(document.createTextNode(chars.slice(cur, s).join("")));
@@ -340,6 +341,12 @@ async function refresh(keepSelection = false) {
       ph.dataset.imgId = String(c.id);
       body.appendChild(ph);
       imgObserver.observe(ph);
+      if (c.text_preview) {
+        const p = document.createElement("div");
+        p.className = "clip-text clip-rich-text";
+        renderPreview(p, c, c.text_preview);
+        body.appendChild(p);
+      }
     } else {
       const p = document.createElement("div");
       p.className = "clip-text";

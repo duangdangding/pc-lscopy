@@ -297,6 +297,13 @@ body {
   padding: 0 1px;
 }
 
+/* 图文记录：缩略图下保留两行文字，避免只显示图片而丢掉文字上下文 */
+.clip-rich-text {
+  margin-top: 6px;
+  max-height: 48px;
+  -webkit-line-clamp: 2;
+}
+
 /* 设置页高亮预览：--hl-preview 由取色器实时写入，未设置（跟随主题）时回退主题强调色 */
 .hl-preview mark {
   background: color-mix(in srgb, var(--hl-preview, var(--accent)) 32%, transparent);

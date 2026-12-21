@@ -2082,11 +2082,16 @@ fn import_clip(app: &AppHandle, obj: &Value, device: &LanDevice) -> bool {
         let Some((png, w, hgt)) = encode_png(img.to_rgba8()) else {
             return false;
         };
-        let hp = hash_bytes(&png);
+        // 新版图文记录会把文字放在图片消息的 text 字段；旧端通常为 null，仍按纯图片处理。
+        let content = text.as_deref().filter(|t| !t.is_empty());
+        let hp = match content {
+            Some(t) => crate::hash_image_text(t, &png),
+            None => hash_bytes(&png),
+        };
         return store_remote(
             &db,
             "image",
-            None,
+            content,
             Some(&png),
             Some(w),
             Some(hgt),
