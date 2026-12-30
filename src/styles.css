@@ -255,6 +255,7 @@ body {
 .clip-check {
   display: flex;
   align-items: center;
+  align-self: center;
   justify-content: center;
   flex: none;
   min-width: 20px;
